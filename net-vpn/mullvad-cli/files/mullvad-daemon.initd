@@ -1,0 +1,13 @@
+#!/sbin/openrc-run
+
+description="Mullvad VPN daemon"
+command="/usr/bin/mullvad-daemon"
+command_args="-vv --disable-stdout-timestamps"
+command_background="yes"
+pidfile="/run/${RC_SVCNAME}.pid"
+export MULLVAD_RESOURCE_DIR="/opt/Mullvad VPN/resources/"
+
+depend() {
+	need net
+	after firewall
+}

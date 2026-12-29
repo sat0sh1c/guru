@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+  <maintainer type="person">
+    <email>0xsat0x@waifu.club</email>
+    <name>sat0sh1c</name>
+  </maintainer>
+  <longdescription>
+    Mullvad VPN daemon and command-line client, built from source without
+    the Electron desktop application. Provides the mullvad-daemon service and
+    the mullvad CLI (including DAITA, multihop and post-quantum support).
+    The included patch makes the nftables firewall fall back to the IPv4
+    table family when the running kernel lacks CONFIG_NF_TABLES_INET.
+  </longdescription>
+  <upstream>
+    <remote-id type="github">mullvad/mullvadvpn-app</remote-id>
+  </upstream>
+</pkgmetadata>

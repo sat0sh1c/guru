@@ -1,0 +1,236 @@
+--- a/talpid-core/src/firewall/linux.rs
++++ b/talpid-core/src/firewall/linux.rs
+@@ -87,6 +87,51 @@
+         .unwrap_or(false)
+ });
+ 
++fn kernel_config() -> Option<String> {
++    let release = fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
++    let release = release.trim();
++    let paths = [
++        format!("/boot/config-{release}"),
++        "/usr/src/linux/.config".to_owned(),
++    ];
++    paths.iter().find_map(|path| fs::read_to_string(path).ok())
++}
++
++/// Returns whether the running kernel has the `inet` nftables family.
++///
++/// `CONFIG_NF_TABLES_INET` depends on `CONFIG_IPV6`. Kernels built without
++/// IPv6 (or without `CONFIG_NF_TABLES_INET`) only support the IPv4 family.
++fn kernel_supports_inet_table() -> bool {
++    if let Some(config) = kernel_config() {
++        let mut has_ipv6 = false;
++        let mut has_nf_tables_inet = false;
++        for line in config.lines() {
++            match line.trim() {
++                "CONFIG_IPV6=y" => has_ipv6 = true,
++                "CONFIG_NF_TABLES_INET=y" => has_nf_tables_inet = true,
++                _ => {}
++            }
++        }
++        return has_ipv6 && has_nf_tables_inet;
++    }
++
++    // No readable kernel config: CONFIG_NF_TABLES_INET cannot be enabled if
++    // IPv6 is disabled, so use the IPv6 sysctl directory as a fallback.
++    fs::metadata("/proc/sys/net/ipv6").is_ok()
++}
++
++pub(crate) fn table_family() -> ProtoFamily {
++    if kernel_supports_inet_table() {
++        ProtoFamily::Inet
++    } else {
++        ProtoFamily::Ipv4
++    }
++}
++
++fn is_inet_family(chain: &Chain<'_>) -> bool {
++    chain.get_table().get_family() == ProtoFamily::Inet
++}
++
+ #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+ enum Direction {
+     In,
+@@ -143,7 +188,7 @@
+ 
+     /// Apply a [`FirewallPolicy`] by setting up [`TABLE_NAME`] nftable.
+     pub fn apply_policy(&mut self, policy: FirewallPolicy) -> Result<()> {
+-        let table = Table::new(TABLE_NAME, ProtoFamily::Inet);
++        let table = Table::new(TABLE_NAME, table_family());
+         let batch = PolicyBatch::new(&table).finalize(&policy, self)?;
+         Self::send_and_process(&batch)?;
+         Self::apply_kernel_config(&policy);
+@@ -152,7 +197,7 @@
+ 
+     /// Remove [`TABLE_NAME`] nftable.
+     pub fn reset_policy(&mut self) -> Result<()> {
+-        let table = Table::new(TABLE_NAME, ProtoFamily::Inet);
++        let table = Table::new(TABLE_NAME, table_family());
+         let mut batch = Batch::new();
+ 
+         // Our batch will add and remove the table even though the goal is just to remove
+@@ -338,8 +383,11 @@
+         // does not work, which is okay. It would also allow us to de-duplicate some copy-paste
+         // code which is present both in this module and in PidManager ..
+         self.add_split_tunneling_rules(policy, firewall)?;
+-        self.add_dhcp_client_rules();
+-        self.add_ndp_rules();
++        let use_inet = is_inet_family(&self.out_chain);
++        self.add_dhcp_client_rules(use_inet);
++        if use_inet {
++            self.add_ndp_rules();
++        }
+         self.add_policy_specific_rules(policy, firewall.fwmark)?;
+ 
+         Ok(self.batch.finalize())
+@@ -507,7 +555,7 @@
+         Ok(())
+     }
+ 
+-    fn add_dhcp_client_rules(&mut self) {
++    fn add_dhcp_client_rules(&mut self, use_inet: bool) {
+         use self::TransportProtocol::Udp;
+         // Outgoing DHCPv4 request
+         for chain in &[&self.out_chain, &self.forward_chain] {
+@@ -526,6 +574,10 @@
+             add_verdict(&mut in_v4, &Verdict::Accept);
+             self.batch.add(&in_v4, nftnl::MsgType::Add);
+         }
++        if !use_inet {
++            return;
++        }
++
+         // Outgoing DHCPv6 request
+         for chain in &[&self.out_chain, &self.forward_chain] {
+             for dhcpv6_server in super::DHCPV6_SERVER_ADDRS {
+@@ -738,6 +790,10 @@
+     }
+ 
+     fn add_allow_tunnel_endpoint_rules(&mut self, endpoint: &AllowedEndpoint, fwmark: u32) {
++        if !is_inet_family(&self.out_chain) && endpoint.endpoint.address.ip().is_ipv6() {
++            return;
++        }
++
+         let mut prerouting_rule = Rule::new(&self.prerouting_chain);
+         // Mark incoming traffic from endpoint with fwmark
+         check_endpoint(&mut prerouting_rule, End::Src, &endpoint.endpoint);
+@@ -784,6 +840,10 @@
+     /// Adds firewall rules allow traffic to flow to the API. Allows the app to reach the API in
+     /// blocked states.
+     fn add_allow_endpoint_rules(&mut self, endpoint: &AllowedEndpoint) {
++        if !is_inet_family(&self.out_chain) && endpoint.endpoint.address.ip().is_ipv6() {
++            return;
++        }
++
+         let mut in_rule = Rule::new(&self.in_chain);
+         // Allow incoming traffic from established connections to the endpoint
+         check_endpoint(&mut in_rule, End::Src, &endpoint.endpoint);
+@@ -814,6 +874,10 @@
+         protocol: TransportProtocol,
+         host: IpAddr,
+     ) -> Result<()> {
++        if !is_inet_family(&self.out_chain) && host.is_ipv6() {
++            return Ok(());
++        }
++
+         for chain in &[&self.out_chain, &self.forward_chain] {
+             let allow_rule = allow_tunnel_dns_rule(chain, interface, protocol, host)?;
+             self.batch.add(&allow_rule, nftnl::MsgType::Add);
+@@ -827,6 +891,10 @@
+         protocol: TransportProtocol,
+         host: IpAddr,
+     ) -> Result<()> {
++        if !is_inet_family(&self.out_chain) && host.is_ipv6() {
++            return Ok(());
++        }
++
+         let chains = [
+             (&self.out_chain, Direction::Out),
+             (&self.forward_chain, Direction::Out),
+@@ -890,6 +958,10 @@
+         tunnel_interface: &str,
+         endpoint: &Endpoint,
+     ) -> Result<()> {
++        if !is_inet_family(&self.out_chain) && endpoint.address.ip().is_ipv6() {
++            return Ok(());
++        }
++
+         for (chain, dir, end) in [
+             (&self.out_chain, Direction::Out, End::Dst),
+             (&self.in_chain, Direction::In, End::Src),
+@@ -936,6 +1008,9 @@
+     /// after the rule allowing the tunnel, otherwise even the tunnel can't talk to that IP.
+     fn add_block_cve_2019_14899(&mut self, tunnel: &TunnelMetadata) {
+         for tunnel_ip in &tunnel.ips {
++            if !is_inet_family(&self.in_chain) && tunnel_ip.is_ipv6() {
++                continue;
++            }
+             let mut rule = Rule::new(&self.in_chain);
+             check_ip(&mut rule, End::Dst, *tunnel_ip);
+             add_verdict(&mut rule, &Verdict::Drop);
+@@ -944,10 +1019,15 @@
+     }
+ 
+     fn add_allow_lan_rules(&mut self) {
++        let use_inet = is_inet_family(&self.out_chain);
++
+         // Output and forward chains
+         for chain in &[&self.out_chain, &self.forward_chain] {
+             // LAN -> LAN
+             for net in ALLOWED_LAN_NETS {
++                if !use_inet && net.is_ipv6() {
++                    continue;
++                }
+                 let mut out_rule = Rule::new(chain);
+                 check_net(&mut out_rule, End::Dst, net);
+                 add_verdict(&mut out_rule, &Verdict::Accept);
+@@ -956,6 +1036,9 @@
+ 
+             // LAN -> Multicast
+             for net in ALLOWED_LAN_MULTICAST_NETS {
++                if !use_inet && net.is_ipv6() {
++                    continue;
++                }
+                 let mut rule = Rule::new(chain);
+                 check_net(&mut rule, End::Dst, net);
+                 add_verdict(&mut rule, &Verdict::Accept);
+@@ -966,6 +1049,9 @@
+         // Input chain
+         // LAN -> LAN
+         for net in ALLOWED_LAN_NETS {
++            if !use_inet && net.is_ipv6() {
++                continue;
++            }
+             let mut in_rule = Rule::new(&self.in_chain);
+             check_net(&mut in_rule, End::Src, net);
+             add_verdict(&mut in_rule, &Verdict::Accept);
+--- a/talpid-core/src/split_tunnel/linux/mod.rs
++++ b/talpid-core/src/split_tunnel/linux/mod.rs
+@@ -6,7 +6,7 @@
+ use anyhow::Context;
+ use libc::pid_t;
+ #[cfg(feature = "cgroup2")]
+-use nftnl::{Batch, Chain, Hook, MsgType, Policy, ProtoFamily, Rule, Table, nft_expr};
++use nftnl::{Batch, Chain, Hook, MsgType, Policy, Rule, Table, nft_expr};
+ use nix::unistd::Pid;
+ use talpid_cgroup::{
+     SPLIT_TUNNEL_CGROUP_NAME,
+@@ -263,7 +263,7 @@
+     let table_name = c"mullvad-test-cgroup2-capability";
+ 
+     let mut batch = Batch::new();
+-    let table = Table::new(table_name, ProtoFamily::Inet);
++    let table = Table::new(table_name, firewall::linux::table_family());
+     batch.add(&table, MsgType::Add);
+ 
+     let mut chain = Chain::new(c"test", &table);
+@@ -279,7 +279,7 @@
+ 
+     // Remove the table. Since this happens is the same batch, the table will never process any packets.
+     // This makes it effectively a dry-run.
+-    let table = Table::new(table_name, ProtoFamily::Inet);
++    let table = Table::new(table_name, firewall::linux::table_family());
+     batch.add(&table, MsgType::Del);
+ 
+     let batch = batch.finalize();
